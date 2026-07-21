@@ -1,6 +1,5 @@
 import { NextResponse } from "next/server";
 import { getServerSession } from "next-auth/next";
-import { authOptions } from "@/lib/auth";
 import { getRecommendations } from "@/lib/spotify";
 
 export async function POST(request: Request) {

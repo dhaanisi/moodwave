@@ -1,98 +1,118 @@
-import { NextAuthOptions } from "next-auth";
+import type { NextAuthOptions } from "next-auth";
 import SpotifyProvider from "next-auth/providers/spotify";
 import { refreshAccessToken } from "@/lib/spotify";
 
 // ─────────────────────────────────────────────────────────
 // Spotify OAuth Scopes
 //
-// Each scope grants specific access to the user's Spotify data.
-// We request the minimum needed for MoodWave's features.
+// These determine what our app can do on behalf of the user.
+// - user-read-email         → read the user's email (for profile display)
+// - user-read-private       → read the user's subscription level
+// - playlist-read-private   → read the user's private playlists
+// - streaming               → control the Spotify player (Web Playback SDK)
 // ─────────────────────────────────────────────────────────
-const scopes = [
-  "user-read-email",         // Read user's email address
-  "user-read-private",       // Read subscription level (free/premium)
-  "playlist-read-private",   // Read private playlists
-  "playlist-modify-public",  // Create/edit public playlists (for save feature later)
-  "playlist-modify-private", // Create/edit private playlists
-  "user-top-read",           // Read user's top tracks/artists (for personalised seeds)
-  "user-read-recently-played", // Read recently played tracks
-].join(" "); // Spotify expects space-separated scopes in the authorization URL
+const SPOTIFY_SCOPES = [
+  "user-read-email",
+  "user-read-private",
+  "playlist-read-private",
+  "streaming",
+].join(" ");
 
-const LOGIN_URL = `https://accounts.spotify.com/authorize?scope=${encodeURIComponent(scopes)}`;
-
+// ─────────────────────────────────────────────────────────
+// authOptions
+//
+// This is the central NextAuth configuration exported for
+// use by both the NextAuth route handler AND any server-side
+// code that calls getServerSession(authOptions).
+// ─────────────────────────────────────────────────────────
 export const authOptions: NextAuthOptions = {
   providers: [
     SpotifyProvider({
-      clientId: process.env.SPOTIFY_CLIENT_ID ?? "",
-      clientSecret: process.env.SPOTIFY_CLIENT_SECRET ?? "",
-      authorization: LOGIN_URL,
+      clientId: process.env.SPOTIFY_CLIENT_ID!,
+      clientSecret: process.env.SPOTIFY_CLIENT_SECRET!,
+      authorization: {
+        params: {
+          scope: SPOTIFY_SCOPES,
+        },
+      },
     }),
   ],
 
+  // Use the default NextAuth sign-in page.
+  // When a user clicks "Sign in with Spotify" on the home page,
+  // NextAuth redirects to /api/auth/signin, which shows the
+  // Spotify OAuth consent screen. After approval, the user is
+  // redirected back to the app.
+
   callbacks: {
-    // ──────────────────────────────────────────────────────
-    // jwt callback — runs every time a JWT is created or
-    // accessed. This is where we persist and refresh tokens.
-    // ──────────────────────────────────────────────────────
+    // ── JWT Callback ───────────────────────────────────────
+    // Runs every time a JWT is created or updated.
+    //
+    // On initial sign-in: `account` is defined and contains
+    //   the OAuth tokens from Spotify. We store them in the JWT.
+    //
+    // On subsequent requests: `account` is undefined and we
+    //   check whether the access token has expired. If so, we
+    //   use the refresh token to get a new one.
     async jwt({ token, account }) {
-      // Case 1: Initial sign-in — `account` is only defined here.
-      // Store everything from the OAuth response into the JWT.
+      // First-time sign-in — save the OAuth tokens
       if (account) {
-        token.accessToken = account.access_token;
-        token.refreshToken = account.refresh_token;
-        // Spotify returns `expires_at` as a Unix timestamp in seconds
-        token.expiresAt = account.expires_at;
-        return token;
-      }
-
-      // Case 2: Token is still valid — return it unchanged
-      const nowInSeconds = Math.floor(Date.now() / 1000);
-      const isExpired = token.expiresAt && nowInSeconds >= token.expiresAt;
-
-      if (!isExpired) {
-        return token;
-      }
-
-      // Case 3: Token has expired — attempt to refresh it
-      console.log("[MoodWave] Spotify token expired, refreshing...");
-
-      if (!token.refreshToken) {
-        console.error("[MoodWave] No refresh token available");
-        return { ...token, error: "RefreshAccessTokenError" as const };
-      }
-
-      try {
-        const refreshed = await refreshAccessToken(token.refreshToken);
-
-        console.log("[MoodWave] Token refreshed successfully");
-
         return {
           ...token,
-          accessToken: refreshed.access_token,
-          // If Spotify issues a new refresh token, use it; otherwise keep the old one
-          refreshToken: refreshed.refresh_token ?? token.refreshToken,
-          // Calculate new expiry: current time + expires_in (seconds)
-          expiresAt: Math.floor(Date.now() / 1000) + refreshed.expires_in,
-          error: undefined, // Clear any previous error
+          accessToken: account.access_token,
+          refreshToken: account.refresh_token,
+          // Spotify returns expires_in as seconds from now
+          expiresAt: Math.floor(Date.now() / 1000) + (account.expires_in as number),
         };
-      } catch (error) {
-        console.error("[MoodWave] Token refresh failed:", error);
-        // Signal to the client that re-authentication is required
-        return { ...token, error: "RefreshAccessTokenError" as const };
       }
+
+      // Token hasn't expired yet — return it as-is
+      if (token.expiresAt && Date.now() / 1000 < token.expiresAt) {
+        return token;
+      }
+
+      // Token has expired — try to refresh it
+      if (token.refreshToken) {
+        try {
+          const refreshed = await refreshAccessToken(token.refreshToken);
+          return {
+            ...token,
+            accessToken: refreshed.access_token,
+            expiresAt: Math.floor(Date.now() / 1000) + refreshed.expires_in,
+            // Spotify may or may not return a new refresh token
+            refreshToken: refreshed.refresh_token ?? token.refreshToken,
+            // Clear any previous error
+            error: undefined,
+          };
+        } catch (error) {
+          console.error("[MoodWave] Failed to refresh access token:", error);
+          return {
+            ...token,
+            error: "RefreshAccessTokenError" as const,
+          };
+        }
+      }
+
+      return token;
     },
 
-    // ──────────────────────────────────────────────────────
-    // session callback — shapes what the client-side
-    // `useSession()` hook and `getServerSession()` return.
-    // We expose accessToken and any error to the frontend.
-    // ──────────────────────────────────────────────────────
+    // ── Session Callback ─────────────────────────────────
+    // Runs every time getSession() or getServerSession() is
+    // called. We forward the access token and any error from
+    // the JWT into the Session object so components and API
+    // routes can access them.
     async session({ session, token }) {
-      session.accessToken = token.accessToken;
-      session.error = token.error;
+      session.accessToken = token.accessToken as string | undefined;
+      session.error = token.error as "RefreshAccessTokenError" | undefined;
       return session;
     },
   },
 
+  // Store session data in an encrypted JWT cookie (no database needed)
+  session: {
+    strategy: "jwt",
+  },
+
+  // Setting secret explicitly (NextAuth also reads NEXTAUTH_SECRET env var)
   secret: process.env.NEXTAUTH_SECRET,
 };
